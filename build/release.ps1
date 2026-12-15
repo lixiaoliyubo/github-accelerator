@@ -29,6 +29,17 @@ function Write-Step { param([string]$Text) Write-Host ('>> ' + $Text) -Foregroun
 function Write-Ok { param([string]$Text) Write-Host ('   ' + $Text) -ForegroundColor Green }
 function Write-Warn2 { param([string]$Text) Write-Host ('   ' + $Text) -ForegroundColor Yellow }
 
+function Push-WithRetry {
+    param([string]$Url, [string]$Ref, [int]$Retries = 3)
+    for ($i = 1; $i -le $Retries; $i++) {
+        git push $Url $Ref 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { return $true }
+        Write-Warn2 ('推送失败（第 ' + $i + ' 次）：' + $Ref)
+        Start-Sleep -Seconds 3
+    }
+    return $false
+}
+
 # ---------- 令牌 ----------
 function Get-Token {
     param([ValidateSet('github', 'gitee')][string]$Kind)
@@ -98,15 +109,11 @@ if (-not $SkipPush) {
     try {
         $ghUrl = 'https://' + $Owner + ':' + $ghToken + '@github.com/' + $Owner + '/' + $Repo + '.git'
         $gtUrl = 'https://' + $Owner + ':' + $gtToken + '@gitee.com/' + $Owner + '/' + $Repo + '.git'
-        git push $ghUrl main:main 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'GitHub 分支推送失败' }
-        git push $ghUrl ('refs/tags/' + $Tag) 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'GitHub tag 推送失败' }
+        if (-not (Push-WithRetry $ghUrl 'main:main')) { throw 'GitHub 分支推送失败' }
+        if (-not (Push-WithRetry $ghUrl ('refs/tags/' + $Tag))) { throw 'GitHub tag 推送失败' }
         Write-Ok 'GitHub 已推送'
-        git push $gtUrl main:main 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Gitee 分支推送失败' }
-        git push $gtUrl ('refs/tags/' + $Tag) 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Gitee tag 推送失败' }
+        if (-not (Push-WithRetry $gtUrl 'main:main')) { throw 'Gitee 分支推送失败' }
+        if (-not (Push-WithRetry $gtUrl ('refs/tags/' + $Tag))) { throw 'Gitee tag 推送失败' }
         Write-Ok 'Gitee 已推送'
         git remote -v | Out-Null
     } finally {
