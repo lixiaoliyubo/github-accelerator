@@ -23,17 +23,30 @@ jobs:
           fetch-depth: 0
 
       - name: 编译 exe（.NET Framework 自带 csc）
-        shell: powershell
-        run: .\build\build.ps1
+        shell: pwsh
+        run: ./build/build.ps1
 
       - name: 打包发行包
-        shell: powershell
+        shell: pwsh
         run: |
-          $tag = if ('${{ github.event.inputs.tag }}' -ne '') { '${{ github.event.inputs.tag }}' } else { '${{ github.ref_name }}' }
-          $zip = "GitHub加速器_$tag.zip"
-          Compress-Archive -Path "dist\GitHub加速器.exe", "README.md", "LICENSE", "一键加速.bat" -DestinationPath $zip -Force
+          $tag = '${{ github.event.inputs.tag }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = '${{ github.ref_name }}' }
+          $exe = Get-ChildItem -Path 'dist' -Filter '*.exe' | Select-Object -First 1
+          if (-not $exe) { throw '编译产物缺失' }
+          $zip = "GitHubAccelerator_$tag.zip"
+          Compress-Archive -Path $exe.FullName, 'README.md', 'LICENSE', '一键加速.bat' -DestinationPath $zip -Force
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "打包完成：$zip"
+
+      - name: 存档构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: GitHubAccelerator-${{ env.TAG }}
+          path: |
+            ${{ env.EXE }}
+            ${{ env.ZIP }}
 
       - name: 创建 GitHub Release
         uses: softprops/action-gh-release@v2
@@ -41,6 +54,7 @@ jobs:
           tag_name: ${{ env.TAG }}
           name: GitHub 加速器 ${{ env.TAG }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            dist/GitHub加速器.exe
+            ${{ env.EXE }}
             ${{ env.ZIP }}

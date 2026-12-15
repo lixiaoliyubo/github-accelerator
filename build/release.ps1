@@ -32,7 +32,7 @@ function Write-Warn2 { param([string]$Text) Write-Host ('   ' + $Text) -Foregrou
 function Push-WithRetry {
     param([string]$Url, [string]$Ref, [int]$Retries = 3)
     for ($i = 1; $i -le $Retries; $i++) {
-        git push $Url $Ref 2>&1 | Out-Null
+        git push -f $Url $Ref 2>&1 | Out-Null
         if ($LASTEXITCODE -eq 0) { return $true }
         Write-Warn2 ('推送失败（第 ' + $i + ' 次）：' + $Ref)
         Start-Sleep -Seconds 3
