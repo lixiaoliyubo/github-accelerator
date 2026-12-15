@@ -31,6 +31,7 @@
 | `3` | 恢复默认：清掉本工具写的记录，hosts 回到原样 |
 | `4` | 查看当前加速状态：列出已生效 IP 并复测延迟 |
 | `5` | 检查更新：对比最新发行版，发现新版本可一键下载替换 |
+| `6` | 守护模式：hosts 被 VPN 等软件改写后 15 秒内自动恢复 |
 | `0` | 退出 |
 
 ### 2. 源码脚本
@@ -102,12 +103,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build\build.ps1
 - 以脚本方式运行时（没有 exe 路径）不替换本体，只把新文件下到 `%TEMP%\GitHubAcceleratorUpdate`
 - 命令行单独检查：`powershell -NoProfile -ExecutionPolicy Bypass -File .\src\GitHubAccelerator.ps1 -CheckUpdate`
 
-## 九、自动发行
+## 九、守护模式（hosts 反复被改写怎么办）
+
+有 VPN / 加速器（例如 LetsVPN、各类 hosts 工具）会自己重算整份 hosts，把本工具的区块直接清掉——表现就是「工具说写好了、浏览器还是打不开」。开启守护后：
+
+- 后台隐藏进程每 15 秒检查一次，发现区块被删或 IP 被改就按缓存立即恢复，并 `ipconfig /flushdns`
+- 自动注册登录自启（计划任务 `GitHubAcceleratorWatchdog`），重启后继续守护
+- 日志：`%LOCALAPPDATA%\GitHubAccelerator\watchdog.log`
+- 菜单 `6` 可开关；执行 `1` 一键加速时如果发现刚写的记录被立刻改掉，会自动开启守护并提示
+
+## 十、自动发行
 
 - **CI 发版（主路径）**：推一个 `v*` tag，`.github/workflows/release.yml` 会在 windows-latest 上编译 exe、打包 zip、创建 Release 并附上产物，同时自动生成 Release Notes。
 - **一键双端发版**：`.\build\release.ps1 -Version 1.2.1` 一条命令完成改版本号 → 编译 → 提交 → 打 tag → 推 GitHub/Gitee → 等 Actions 产出 Release → 建 Gitee 发行版并上传 exe。
 - 令牌优先读环境变量 `GITHUB_TOKEN` / `GITEE_TOKEN`，否则从本机 `accounts.md` 里取，**不会写进仓库**；推送同样走一次性含令牌 URL，`git remote` 保持为空。
 
-## 十、许可
+## 十一、许可
 
 本项目以 **MIT License** 开源，可自由使用、修改、分发与商用，详见 [LICENSE](LICENSE)。图标为自有品牌素材。

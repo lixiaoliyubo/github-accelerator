@@ -9,6 +9,7 @@ param(
     [switch]$SpeedTestOnly,
     [switch]$Auto,
     [switch]$CheckUpdate,
+    [switch]$Watchdog,
     [string]$HostsFile = '',
     [string]$ExePath = ''
 )
@@ -24,9 +25,15 @@ $script:StartMark = '# === GitHub Accelerator START ==='
 $script:EndMark   = '# === GitHub Accelerator END ==='
 
 # 版本号（发版时由 build/release.ps1 自动改写，勿手改格式）
-$script:Version = '1.2.1'
+$script:Version = '1.3.0'
 $script:RepoGh  = 'lixiaoliyubo/github-accelerator'
 $script:RepoGt  = 'lixiaoliyubo/github-accelerator'
+
+# 守护模式要用到的本机数据目录
+$script:DataDir   = Join-Path $env:LOCALAPPDATA 'GitHubAccelerator'
+$script:CacheFile = Join-Path $script:DataDir 'lastapply.txt'
+$script:WatchLog  = Join-Path $script:DataDir 'watchdog.log'
+$script:WatchTask = 'GitHubAcceleratorWatchdog'
 
 # 需要加速的域名（github.com 只影响主站，子域各写各的）
 $script:Targets = @(
@@ -292,9 +299,42 @@ function Resolve-DohAddress {
     }
     return @($set)
 }
+
+# 真·可访问校验：完成 TLS 后真的发一个 HTTP 请求，能拿到状态行才算通。
+# 有些 IP 能完成握手、证书也对得上，但随后的请求会被中途重置/丢弃，
+# 只凭「TLS 通」选 IP 就会出现「工具说写好了、浏览器还是打不开」。
+function Test-HttpOverTls {
+    param([string]$IP, [string]$ServerName, [int]$TimeoutMs = 4000)
+    $client = New-Object Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync($IP, 443)
+        if (-not $task.Wait($TimeoutMs)) { return '' }
+        $cb = [Net.Security.RemoteCertificateValidationCallback] { param($s, $c, $ch, $e) return $true }
+        $ssl = New-Object Net.Security.SslStream($client.GetStream(), $false, $cb)
+        try { $ssl.ReadTimeout = $TimeoutMs; $ssl.WriteTimeout = $TimeoutMs } catch { }
+        $ssl.AuthenticateAsClient($ServerName)
+        $cert = New-Object Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+        if (-not (Test-CertMatch $cert $ServerName)) { try { $ssl.Dispose() } catch { }; return 'CERT' }
+        $req = "GET / HTTP/1.1" + [char]13 + [char]10 + "Host: " + $ServerName + [char]13 + [char]10 + "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)" + [char]13 + [char]10 + "Accept: */*" + [char]13 + [char]10 + "Connection: close" + [char]13 + [char]10 + [char]13 + [char]10
+        $bytes = [Text.Encoding]::ASCII.GetBytes($req)
+        $ssl.Write($bytes, 0, $bytes.Length)
+        $ssl.Flush()
+        $buf = New-Object byte[] 256
+        $n = $ssl.Read($buf, 0, $buf.Length)
+        $line = ''
+        if ($n -gt 0) { $line = [Text.Encoding]::ASCII.GetString($buf, 0, $n) }
+        try { $ssl.Dispose() } catch { }
+        if ($line -match '^HTTP/1\.[01] (\d{3})') { return $Matches[1] }
+        return ''
+    } catch {
+        return ''
+    } finally {
+        try { $client.Close() } catch { }
+    }
+}
 '@
 
-# 三类工作线程：解析 / 测速 / 证书校验
+# 三类工作线程：解析 / 测速 / 证书 + 实测访问校验
 $script:BodyDoh = 'param($Name)' + "`r`n" + $script:WorkerPrelude + "`r`n" + @'
 $ips = @(Resolve-DohAddress $Name)
 [pscustomobject]@{ Name = $Name; IPs = $ips }
@@ -307,8 +347,8 @@ $ms = Test-Latency $IP 900
 
 $script:BodyTls = 'param($Pair)' + "`r`n" + $script:WorkerPrelude + "`r`n" + @'
 $p = $Pair.Split('|')
-$ok = Test-TlsName $p[1] $p[0]
-[pscustomobject]@{ Pair = $Pair; Ok = $ok }
+$code = Test-HttpOverTls $p[1] $p[0] 4000
+[pscustomobject]@{ Pair = $Pair; Code = $code }
 '@
 
 function New-WorkPool {
@@ -394,7 +434,7 @@ function Measure-Targets {
     foreach ($r in $lat) { $msMap[[string]$r.IP] = [int]$r.Ms }
     Write-Host ('  完成 {0:N1}s' -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
 
-    # --- 3) 并行 TLS 证书校验（每轮每域名试 2 个，最多 3 轮 = 6 次，与串行版上限一致） ---
+    # --- 3) 并行「证书 + 实测访问」校验（每轮每域名试 2 个，最多 4 轮 = 8 次） ---
     $queues = @{}
     $picked = @{}
     $state = @{}
@@ -413,8 +453,8 @@ function Measure-Targets {
     }
 
     $sw.Restart()
-    Write-Host ('  > 证书校验   （按域名并行试探）...') -ForegroundColor DarkGray -NoNewline
-    for ($round = 1; $round -le 3; $round++) {
+    Write-Host ('  > 可用性校验 （证书 + 真实 HTTP 试访问，按域名并行）...') -ForegroundColor DarkGray -NoNewline
+    for ($round = 1; $round -le 4; $round++) {
         $pairs = New-Object 'System.Collections.Generic.List[string]'
         foreach ($d in $script:Targets) {
             if ($state[$d] -ne 'PENDING') { continue }
@@ -429,7 +469,7 @@ function Measure-Targets {
         $res = @(Invoke-WorkPool $pool $script:BodyTls $pairs 45)
         try { $pool.Close(); $pool.Dispose() } catch { }
         foreach ($r in $res) {
-            if (-not $r.Ok) { continue }
+            if ([string]$r.Code -notmatch '^\d{3}$') { continue }
             $p = $r.Pair.Split('|')
             if ($state[$p[0]] -ne 'PENDING') { continue }
             $picked[$p[0]] = $p[1]
@@ -454,8 +494,8 @@ function Measure-Targets {
             }
             'DNSFAIL' { Write-Host '解析失败，跳过' -ForegroundColor DarkYellow }
             'UNREACH' { Write-Host '全部不可达' -ForegroundColor DarkYellow }
-            'CERTFAIL' { Write-Host '证书校验未通过，跳过' -ForegroundColor DarkYellow }
-            default { Write-Host '证书校验未通过，跳过' -ForegroundColor DarkYellow }
+            'CERTFAIL' { Write-Host '证书或访问校验未通过，跳过' -ForegroundColor DarkYellow }
+            default { Write-Host '证书或访问校验未通过，跳过' -ForegroundColor DarkYellow }
         }
     }
     return $rows
@@ -488,7 +528,7 @@ function Save-HostsText {
 }
 
 function Apply-Hosts {
-    param($Rows)
+    param($Rows, [switch]$NoBackup)
     if (-not (Test-Admin)) { throw '需要管理员权限' }
     $text = Remove-HostsBlock (Get-HostsText)
     $chars = [char[]]@("`r", "`n")
@@ -499,6 +539,13 @@ function Apply-Hosts {
     foreach ($r in $Rows) { $lines.Add(($r.IP + ' ' + $r.Domain)) }
     $lines.Add($script:EndMark)
     Save-HostsText ($text + ($lines -join "`r`n") + "`r`n")
+    # 记下本次生效的记录，守护模式据此恢复
+    try {
+        $cache = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($r in $Rows) { $cache.Add($r.IP + ' ' + $r.Domain) }
+        if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }
+        [IO.File]::WriteAllLines($script:CacheFile, $cache, (New-Object System.Text.UTF8Encoding($false)))
+    } catch { }
 }
 
 function Restore-Hosts {
@@ -686,6 +733,110 @@ function Show-UpdateHint {
     }
 }
 
+# ---------------- 守护模式（hosts 被其他软件改写后自动恢复） ----------------
+
+function Get-CachedRows {
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    if (-not (Test-Path -LiteralPath $script:CacheFile)) { return $rows }
+    foreach ($line in [IO.File]::ReadAllLines($script:CacheFile)) {
+        $p = $line.Trim() -split '\s+'
+        if ($p.Count -ge 2) { $rows.Add((New-Object psobject -Property @{ IP = $p[0]; Domain = $p[1]; Ms = -1 })) }
+    }
+    return $rows
+}
+
+# 区块是否还在、内容是否与缓存一致
+function Test-HostsBlockAlive {
+    $rows = @(Get-CachedRows)
+    if ($rows.Count -eq 0) { return $true }
+    $text = Get-HostsText
+    foreach ($r in $rows) {
+        if ($text -notmatch [regex]::Escape($r.IP + ' ' + $r.Domain)) { return $false }
+    }
+    return $true
+}
+
+function Test-WatchdogRunning {
+    try {
+        $list = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop
+        foreach ($pr in $list) {
+            if ($pr.CommandLine -and $pr.CommandLine -match '(GitHubAccelerator|watchdog)\.ps1.+(-Watchdog|Watchdog)') { return $true }
+        }
+    } catch { }
+    return $false
+}
+
+function Start-Watchdog {
+    param([switch]$Quiet)
+    if (Test-WatchdogRunning) {
+        if (-not $Quiet) { Write-Host '  守护已在运行。' -ForegroundColor Green }
+        return
+    }
+    if ((Get-CachedRows).Count -eq 0) {
+        Write-Host '  还没有可守护的记录，请先执行一次 [1] 一键加速。' -ForegroundColor Yellow
+        return
+    }
+    # 把脚本复制到纯英文目录+vbs/cmd 启动器，避免计划任务里的中文路径乱码
+    try {
+        if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Path $script:DataDir -Force | Out-Null }
+        $wdPs1 = Join-Path $script:DataDir 'watchdog.ps1'
+        $wdCmd = Join-Path $script:DataDir 'watchdog.cmd'
+        [IO.File]::WriteAllText($wdPs1, [IO.File]::ReadAllText($PSCommandPath), (New-Object System.Text.UTF8Encoding($true)))
+        $cmdBody = '@echo off' + "`r`n" + 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $wdPs1 + '" -Watchdog' + "`r`n"
+        [IO.File]::WriteAllText($wdCmd, $cmdBody, (New-Object System.Text.ASCIIEncoding))
+        # 1) 立刻拉起后台守护（直接调 powershell，避免部分环境 Start-Process 启动 .cmd 失败）
+        $psArg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $wdPs1 + '" -Watchdog'
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $psArg -WindowStyle Hidden | Out-Null
+        # 2) 注册登录自启，重启后也能守护
+        try {
+            schtasks.exe /Create /TN $script:WatchTask /TR ('"' + $wdCmd + '"') /SC ONLOGON /RL HIGHEST /F | Out-Null
+            if ($LASTEXITCODE -eq 0) { Write-Host '  已注册登录自启（计划任务 GitHubAcceleratorWatchdog）。' -ForegroundColor DarkGray }
+        } catch { }
+    } catch {
+        Write-Host ('  守护启动失败：' + $_.Exception.Message) -ForegroundColor Red
+        return
+    }
+    if (-not $Quiet) {
+        Write-Host '  守护已开启：每 15 秒检查一次，hosts 被改写会立即恢复。' -ForegroundColor Green
+        Write-Host ('  日志：' + $script:WatchLog) -ForegroundColor DarkGray
+    }
+}
+
+function Stop-Watchdog {
+    $killed = 0
+    try {
+        $list = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction Stop
+        foreach ($pr in $list) {
+            if ($pr.CommandLine -and $pr.CommandLine -match '(GitHubAccelerator|watchdog)\.ps1.+(-Watchdog|Watchdog)') {
+                Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue
+                $killed++
+            }
+        }
+    } catch { }
+    try { schtasks.exe /Delete /TN $script:WatchTask /F | Out-Null } catch { }
+    Write-Host ('  守护已关闭（结束进程 ' + $killed + ' 个，已删除登录自启）。') -ForegroundColor Yellow
+}
+
+function Invoke-Watchdog {
+    $rows = @(Get-CachedRows)
+    if ($rows.Count -eq 0) { return }
+    while ($true) {
+        try {
+            if (-not (Test-HostsBlockAlive)) {
+                Apply-Hosts $rows
+                try {
+                    Add-Content -LiteralPath $script:WatchLog -Encoding UTF8 -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  hosts 被改写，已恢复 ' + $rows.Count + ' 条记录')
+                } catch { }
+            }
+        } catch {
+            try {
+                Add-Content -LiteralPath $script:WatchLog -Encoding UTF8 -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  恢复失败：' + $_.Exception.Message)
+            } catch { }
+        }
+        Start-Sleep -Seconds 15
+    }
+}
+
 # ---------------- 动作 ----------------
 
 function Test-Access {
@@ -697,7 +848,17 @@ function Test-Access {
             $r = Invoke-WebRequest -Uri $Url -Method Head -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
         }
         return $r.StatusCode
-    } catch { return 0 }
+    } catch {
+        # 有些域名不支持 HEAD，退回 GET 再确认一次
+        try {
+            if ($PSVersionTable.PSVersion.Major -ge 6) {
+                $r2 = Invoke-WebRequest -Uri $Url -Method Get -TimeoutSec $TimeoutSec -ErrorAction Stop
+            } else {
+                $r2 = Invoke-WebRequest -Uri $Url -Method Get -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
+            }
+            return $r2.StatusCode
+        } catch { return 0 }
+    }
 }
 
 function Invoke-Accelerate {
@@ -706,6 +867,20 @@ function Invoke-Accelerate {
     Write-Step '开始解析并测速（每行一个域名，绿字为最优 IP 及延迟）'
     Write-Host ''
     $rows = @(Measure-Targets)
+    # 本轮没测通的域名，沿用上次已验证可用的 IP，避免线路抖动导致这些域名突然失联
+    $cached = @(Get-CachedRows)
+    if ($cached.Count -gt 0 -and $rows.Count -gt 0) {
+        $have = @{}
+        foreach ($r in $rows) { $have[$r.Domain] = $true }
+        $carry = 0
+        foreach ($c in $cached) {
+            if (-not $have.ContainsKey($c.Domain)) {
+                $rows += (New-Object psobject -Property @{ Domain = $c.Domain; IP = $c.IP; Ms = -1 })
+                $carry++
+            }
+        }
+        if ($carry -gt 0) { Write-Host ('  本轮未测通的 ' + $carry + ' 个域名，沿用上次可用记录') -ForegroundColor DarkGray }
+    }
     Write-Host ''
     if ($rows.Count -eq 0) {
         Write-Host '  所有域名都没测通，可能是当前网络无法访问 DoH，请检查网络后重试。' -ForegroundColor Red
@@ -723,6 +898,13 @@ function Invoke-Accelerate {
     Write-Host ('  github.com                 -> ' + $(if ($c1 -gt 0) { 'HTTP ' + $c1 + '  正常' } else { '失败' })) -ForegroundColor $(if ($c1 -gt 0) { 'Green' } else { 'Yellow' })
     Write-Host ('  raw.githubusercontent.com  -> ' + $(if ($c2 -gt 0) { 'HTTP ' + $c2 + '  正常' } else { '失败' })) -ForegroundColor $(if ($c2 -gt 0) { 'Green' } else { 'Yellow' })
     Write-Host ''
+    # 复查：有些 VPN / 加速器会立刻重写 hosts，把本工具的区块清掉
+    Start-Sleep -Seconds 2
+    if (-not (Test-HostsBlockAlive)) {
+        Write-Host '  警告：刚写入的记录被其他程序改掉了（常见于 VPN / 加速器软件）。' -ForegroundColor Yellow
+        Write-Host '        已自动开启守护模式，hosts 被改写会在 15 秒内恢复。' -ForegroundColor Yellow
+        Start-Watchdog -Quiet
+    }
     Write-Host '  提示：浏览器或 Git 客户端若仍慢，请完全关闭后重开（DNS 有缓存）。' -ForegroundColor DarkGray
     Write-Host '  效果不佳时重跑本工具可换更快的 IP，或选 [3] 恢复默认。' -ForegroundColor DarkGray
 }
@@ -762,6 +944,11 @@ function Show-Status {
 
 # ---------------- 入口 ----------------
 
+if ($Watchdog) {
+    Invoke-Watchdog
+    exit
+}
+
 if ($CheckUpdate) {
     Write-Title
     Invoke-CheckUpdate
@@ -800,6 +987,7 @@ while ($true) {
     Write-Host '   [3]  恢复默认（清除本工具写入的记录）' -ForegroundColor White
     Write-Host '   [4]  查看当前加速状态' -ForegroundColor White
     Write-Host '   [5]  检查更新（发现新版本可一键升级）' -ForegroundColor White
+    Write-Host '   [6]  守护模式（hosts 被 VPN 等软件改写后自动恢复）' -ForegroundColor White
     Write-Host '   [0]  退出' -ForegroundColor DarkGray
     Write-Host ''
     $choice = Read-Host '   请输入序号'
@@ -828,6 +1016,20 @@ while ($true) {
             Write-Title
             Invoke-CheckUpdate -Interactive
             $script:UpdateInfo = Get-ReleaseInfo 3
+            Write-Host ''
+            [void](Read-Host '  按回车返回菜单')
+        }
+        '6' {
+            Write-Title
+            if (Test-WatchdogRunning) {
+                Write-Host '  守护正在运行。' -ForegroundColor Green
+                Write-Host ''
+                Write-Host '   输入 [s] 关闭守护，其它任意键返回菜单' -ForegroundColor DarkGray
+                $a = Read-Host '   请选择'
+                if ($a -match '^(s|S)') { Stop-Watchdog }
+            } else {
+                Start-Watchdog
+            }
             Write-Host ''
             [void](Read-Host '  按回车返回菜单')
         }
