@@ -1,5 +1,5 @@
 ﻿<#
-  GitHub 一键加速工具 v1.0
+  GitHub 一键加速工具 v1.1
   原理：通过 DoH(加密DNS) 解析 GitHub 相关域名的真实 IP，
         对候选 IP 做 443 端口多线路测速，取最快者写入系统 hosts，并刷新 DNS 缓存。
   说明：只改 hosts 中自己维护的区块，恢复时可一键还原，不影响原有内容。
@@ -64,8 +64,8 @@ function Write-Title {
     Clear-Host
     Write-Host ''
     Write-Host '  ==============================================================' -ForegroundColor DarkCyan
-    Write-Host '          GitHub 一键加速工具   v1.0' -ForegroundColor Cyan
-    Write-Host '          DoH 解析  +  多线路测速  +  hosts 加速' -ForegroundColor DarkGray
+    Write-Host '          GitHub 一键加速工具   v1.1' -ForegroundColor Cyan
+    Write-Host '          DoH 解析  +  多线程并行测速  +  hosts 加速' -ForegroundColor DarkGray
     Write-Host '  ==============================================================' -ForegroundColor DarkCyan
     Write-Host ''
 }
@@ -117,6 +117,8 @@ function Resolve-DohAddress {
                 }
             }
         } catch { }
+        # 阿里/腾讯两个国内端点已给出结果就直接返回，不再等 1.1.1.1 与 dns.google（常被墙，白等 4 秒）
+        if ($set.Count -gt 0 -and $idx -ge 2) { break }
     }
     if ($set.Count -eq 0) {
         try {
@@ -187,52 +189,266 @@ function Test-TlsName {
     }
 }
 
+# ---------------- 并行执行框架 ----------------
+
+# 每个工作线程需要自带一份工具函数（Runspace 之间不共享作用域）
+$script:WorkerPrelude = @'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+
+function Test-Latency {
+    param([string]$IP, [int]$TimeoutMs = 900)
+    $client = New-Object Net.Sockets.TcpClient
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $task = $client.ConnectAsync($IP, 443)
+        if (-not $task.Wait($TimeoutMs)) { return -1 }
+        if (-not $client.Connected) { return -1 }
+        $sw.Stop()
+        return [int]$sw.ElapsedMilliseconds
+    } catch {
+        return -1
+    } finally {
+        try { $client.Close() } catch { }
+    }
+}
+
+function Test-CertMatch {
+    param($Cert, [string]$HostName)
+    $san = ''
+    foreach ($e in $Cert.Extensions) {
+        if ($e.Oid.Value -eq '2.5.29.17') { $san = $e.Format($false) }
+    }
+    if ([string]::IsNullOrEmpty($san)) { return $false }
+    foreach ($m in [regex]::Matches($san, 'DNS Name=([^,\s]+)')) {
+        $n = $m.Groups[1].Value
+        if ($n -eq $HostName) { return $true }
+        if ($n.StartsWith('*.')) {
+            $suffix = $n.Substring(1)
+            if ($HostName.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)) {
+                $prefix = $HostName.Substring(0, $HostName.Length - $suffix.Length)
+                if ($prefix.Length -gt 0 -and $prefix -notmatch '\.') { return $true }
+            }
+        }
+    }
+    return $false
+}
+
+function Test-TlsName {
+    param([string]$IP, [string]$ServerName, [int]$TimeoutMs = 3500)
+    $client = New-Object Net.Sockets.TcpClient
+    try {
+        $task = $client.ConnectAsync($IP, 443)
+        if (-not $task.Wait($TimeoutMs)) { return $false }
+        $callback = [Net.Security.RemoteCertificateValidationCallback] { param($sender, $cert, $chain, $errors) return $true }
+        $ssl = New-Object Net.Security.SslStream($client.GetStream(), $false, $callback)
+        $ssl.AuthenticateAsClient($ServerName)
+        $remote = New-Object Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+        $ok = Test-CertMatch $remote $ServerName
+        $ssl.Dispose()
+        return $ok
+    } catch {
+        return $false
+    } finally {
+        try { $client.Close() } catch { }
+    }
+}
+
+function Resolve-DohAddress {
+    param([string]$Name)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]'
+    $urls = @(
+        ('https://dns.alidns.com/resolve?name=' + $Name + '&type=A'),
+        ('https://doh.pub/dns-query?name=' + $Name + '&type=A'),
+        ('https://1.1.1.1/dns-query?name=' + $Name + '&type=A'),
+        ('https://dns.google/resolve?name=' + $Name + '&type=A')
+    )
+    $idx = 0
+    foreach ($u in $urls) {
+        $idx++
+        try {
+            $r = Invoke-RestMethod -Uri $u -Headers @{ Accept = 'application/dns-json' } -TimeoutSec 2 -ErrorAction Stop
+            if ($null -ne $r.Answer) {
+                foreach ($a in $r.Answer) {
+                    if ($a.type -eq 1 -and $a.data -match '^\d{1,3}(\.\d{1,3}){3}$') { [void]$set.Add($a.data) }
+                }
+            }
+        } catch { }
+        # 阿里/腾讯两个国内端点已给出结果就直接返回，不再等 1.1.1.1 与 dns.google（常被墙，白等 4 秒）
+        if ($set.Count -gt 0 -and $idx -ge 2) { break }
+    }
+    if ($set.Count -eq 0) {
+        try {
+            [Net.Dns]::GetHostAddresses($Name) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object {
+                [void]$set.Add($_.IPAddressToString)
+            }
+        } catch { }
+    }
+    return @($set)
+}
+'@
+
+# 三类工作线程：解析 / 测速 / 证书校验
+$script:BodyDoh = 'param($Name)' + "`r`n" + $script:WorkerPrelude + "`r`n" + @'
+$ips = @(Resolve-DohAddress $Name)
+[pscustomobject]@{ Name = $Name; IPs = $ips }
+'@
+
+$script:BodyLat = 'param($IP)' + "`r`n" + $script:WorkerPrelude + "`r`n" + @'
+$ms = Test-Latency $IP 900
+[pscustomobject]@{ IP = $IP; Ms = $ms }
+'@
+
+$script:BodyTls = 'param($Pair)' + "`r`n" + $script:WorkerPrelude + "`r`n" + @'
+$p = $Pair.Split('|')
+$ok = Test-TlsName $p[1] $p[0]
+[pscustomobject]@{ Pair = $Pair; Ok = $ok }
+'@
+
+function New-WorkPool {
+    param([int]$MaxThreads = 16)
+    $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $pool = [runspacefactory]::CreateRunspacePool(1, [Math]::Max(1, $MaxThreads), $iss, $Host)
+    $pool.Open()
+    return $pool
+}
+
+function Invoke-WorkPool {
+    param($Pool, [string]$Body, [object[]]$Items, [int]$TimeoutSec = 60)
+    $jobs = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($a in $Items) {
+        $ps = [powershell]::Create()
+        $ps.RunspacePool = $Pool
+        [void]$ps.AddScript($Body).AddArgument($a)
+        $jobs.Add((New-Object psobject -Property @{ PS = $ps; H = $ps.BeginInvoke(); Done = $false }))
+    }
+    $out = New-Object 'System.Collections.Generic.List[object]'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $pending = 0
+        foreach ($j in $jobs) {
+            if ($j.Done) { continue }
+            if ($j.H.IsCompleted) {
+                try {
+                    foreach ($r in $j.PS.EndInvoke($j.H)) { if ($null -ne $r) { $out.Add($r) } }
+                } catch { }
+                try { $j.PS.Dispose() } catch { }
+                $j.Done = $true
+            } else {
+                $pending++
+            }
+        }
+        if ($pending -eq 0) { break }
+        if ($sw.Elapsed.TotalSeconds -gt $TimeoutSec) { break }
+        Start-Sleep -Milliseconds 30
+    }
+    foreach ($j in $jobs) {
+        if (-not $j.Done) { try { $j.PS.Stop() } catch { }; try { $j.PS.Dispose() } catch { } }
+    }
+    return $out
+}
+
 function Measure-Targets {
+    $total = $script:Targets.Count
+    $threads = [Math]::Min(16, [Math]::Max(4, $total))
+
+    # --- 1) 并行 DoH 解析（14 个域名同时查） ---
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Write-Host ('  > 域名解析   （{0} 个域名 / {1} 线程）...' -f $total, $threads) -ForegroundColor DarkGray -NoNewline
+    $pool = New-WorkPool $threads
+    $doh = @(Invoke-WorkPool $pool $script:BodyDoh $script:Targets 30)
+    try { $pool.Close(); $pool.Dispose() } catch { }
+    Write-Host ('  完成 {0:N1}s' -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+
+    # 合并 DoH 结果与官方兜底池
+    $map = @{}
+    foreach ($d in $script:Targets) { $map[$d] = New-Object 'System.Collections.Generic.List[string]' }
+    foreach ($r in $doh) {
+        if (-not $map.ContainsKey($r.Name)) { continue }
+        foreach ($ip in $r.IPs) { if (-not $map[$r.Name].Contains($ip)) { $map[$r.Name].Add($ip) } }
+    }
+    foreach ($d in $script:Targets) {
+        if ($script:Fallback.ContainsKey($d)) {
+            foreach ($ip in $script:Fallback[$d]) { if (-not $map[$d].Contains($ip)) { $map[$d].Add($ip) } }
+        }
+    }
+
+    # --- 2) 并行 TCP 443 测速（IP 去重后一次性测完） ---
+    $allIps = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($d in $script:Targets) {
+        foreach ($ip in $map[$d]) { if (-not $allIps.Contains($ip)) { $allIps.Add($ip) } }
+    }
+    $sw.Restart()
+    Write-Host ('  > 线路测速   （{0} 个候选 IP / 去重后 {1} 个）...' -f ($total * 6), $allIps.Count) -ForegroundColor DarkGray -NoNewline
+    $latPool = [Math]::Min(32, [Math]::Max(4, $allIps.Count))
+    $pool = New-WorkPool $latPool
+    $lat = @(Invoke-WorkPool $pool $script:BodyLat $allIps 60)
+    try { $pool.Close(); $pool.Dispose() } catch { }
+    $msMap = @{}
+    foreach ($r in $lat) { $msMap[[string]$r.IP] = [int]$r.Ms }
+    Write-Host ('  完成 {0:N1}s' -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+
+    # --- 3) 并行 TLS 证书校验（每轮每域名试 2 个，最多 3 轮 = 6 次，与串行版上限一致） ---
+    $queues = @{}
+    $picked = @{}
+    $state = @{}
+    foreach ($d in $script:Targets) {
+        $cands = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($ip in $map[$d]) {
+            if ($msMap.ContainsKey($ip) -and $msMap[$ip] -ge 0) {
+                $cands.Add((New-Object psobject -Property @{ IP = $ip; Ms = $msMap[$ip] }))
+            }
+        }
+        $queues[$d] = @($cands | Sort-Object -Property Ms)
+        $picked[$d] = $null
+        if ($map[$d].Count -eq 0) { $state[$d] = 'DNSFAIL' }
+        elseif ($cands.Count -eq 0) { $state[$d] = 'UNREACH' }
+        else { $state[$d] = 'PENDING' }
+    }
+
+    $sw.Restart()
+    Write-Host ('  > 证书校验   （按域名并行试探）...') -ForegroundColor DarkGray -NoNewline
+    for ($round = 1; $round -le 3; $round++) {
+        $pairs = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($d in $script:Targets) {
+            if ($state[$d] -ne 'PENDING') { continue }
+            $q = @($queues[$d])
+            if ($q.Count -eq 0) { $state[$d] = 'CERTFAIL'; continue }
+            $take = [Math]::Min(2, $q.Count)
+            for ($k = 0; $k -lt $take; $k++) { $pairs.Add($d + '|' + $q[$k].IP) }
+            $queues[$d] = @($q | Select-Object -Skip $take)
+        }
+        if ($pairs.Count -eq 0) { break }
+        $pool = New-WorkPool ([Math]::Min(28, $pairs.Count))
+        $res = @(Invoke-WorkPool $pool $script:BodyTls $pairs 45)
+        try { $pool.Close(); $pool.Dispose() } catch { }
+        foreach ($r in $res) {
+            if (-not $r.Ok) { continue }
+            $p = $r.Pair.Split('|')
+            if ($state[$p[0]] -ne 'PENDING') { continue }
+            $picked[$p[0]] = $p[1]
+            $state[$p[0]] = 'OK'
+        }
+    }
+    Write-Host ('  完成 {0:N1}s' -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+    Write-Host ''
+
+    # --- 4) 按域名原始顺序输出结果 ---
     $rows = New-Object 'System.Collections.Generic.List[object]'
-    $memo = @{}
     $i = 0
     foreach ($d in $script:Targets) {
         $i++
-        Write-Host ('  [{0,2}/{1}] {2,-42}' -f $i, $script:Targets.Count, $d) -NoNewline
-        $ips = @(Resolve-DohAddress $d)
-        if ($script:Fallback.ContainsKey($d)) {
-            $ips = @($ips + $script:Fallback[$d] | Select-Object -Unique)
-        }
-        if ($ips.Count -eq 0) {
-            Write-Host '解析失败，跳过' -ForegroundColor DarkYellow
-            continue
-        }
-        $cands = New-Object 'System.Collections.Generic.List[object]'
-        foreach ($ip in $ips) {
-            if ($memo.ContainsKey($ip)) {
-                $ms = $memo[$ip]
-            } else {
-                $ms = Test-Latency $ip
-                $memo[$ip] = $ms
+        Write-Host ('  [{0,2}/{1}] {2,-42}' -f $i, $total, $d) -NoNewline
+        switch ($state[$d]) {
+            'OK' {
+                $ip = $picked[$d]
+                $ms = $msMap[$ip]
+                Write-Host ('{0,-16}{1,5} ms' -f $ip, $ms) -ForegroundColor Green
+                $rows.Add((New-Object psobject -Property @{ Domain = $d; IP = $ip; Ms = $ms }))
             }
-            if ($ms -ge 0) {
-                $o = New-Object psobject -Property @{ IP = $ip; Ms = $ms }
-                $cands.Add($o)
-            }
-        }
-        if ($cands.Count -eq 0) {
-            Write-Host '全部不可达' -ForegroundColor DarkYellow
-            continue
-        }
-        $sorted = @($cands | Sort-Object -Property Ms)
-        $picked = $null
-        $tries = 0
-        foreach ($c in $sorted) {
-            $tries++
-            if (Test-TlsName $c.IP $d) { $picked = $c; break }
-            if ($tries -ge 6) { break }
-        }
-        if ($null -ne $picked) {
-            Write-Host ('{0,-16}{1,5} ms' -f $picked.IP, $picked.Ms) -ForegroundColor Green
-            $row = New-Object psobject -Property @{ Domain = $d; IP = $picked.IP; Ms = $picked.Ms }
-            $rows.Add($row)
-        } else {
-            Write-Host '证书校验未通过，跳过' -ForegroundColor DarkYellow
+            'DNSFAIL' { Write-Host '解析失败，跳过' -ForegroundColor DarkYellow }
+            'UNREACH' { Write-Host '全部不可达' -ForegroundColor DarkYellow }
+            'CERTFAIL' { Write-Host '证书校验未通过，跳过' -ForegroundColor DarkYellow }
+            default { Write-Host '证书校验未通过，跳过' -ForegroundColor DarkYellow }
         }
     }
     return $rows
