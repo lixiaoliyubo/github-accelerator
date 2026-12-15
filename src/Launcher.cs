@@ -8,8 +8,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("GitHub 加速器")]
 [assembly: AssemblyDescription("GitHub 一键加速工具：DoH 解析 + 多线路测速 + hosts 落地")]
 [assembly: AssemblyCompany("源动力")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace GitHubAccelerator
 {

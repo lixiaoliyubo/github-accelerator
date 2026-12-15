@@ -24,7 +24,7 @@ $script:StartMark = '# === GitHub Accelerator START ==='
 $script:EndMark   = '# === GitHub Accelerator END ==='
 
 # 版本号（发版时由 build/release.ps1 自动改写，勿手改格式）
-$script:Version = '1.2.0'
+$script:Version = '1.2.1'
 $script:RepoGh  = 'lixiaoliyubo/github-accelerator'
 $script:RepoGt  = 'lixiaoliyubo/github-accelerator'
 
@@ -532,12 +532,26 @@ function Get-CurrentRows {
 
 # ---------------- 版本与自动升级 ----------------
 
+# Gitee 的 JSON 响应不带 charset，PowerShell 5.1 会按 Latin-1 解码导致中文乱码，这里强制按 UTF-8 解
+function Invoke-JsonUtf8 {
+    param([string]$Url, [int]$TimeoutSec = 4)
+    $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+    $json = ''
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $json = [string]$resp.Content
+    } else {
+        try { $json = [Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()) }
+        catch { $json = [string]$resp.Content }
+    }
+    return ($json | ConvertFrom-Json)
+}
+
 # 取最新发行版信息：先问 Gitee（国内直连快），失败再问 GitHub
 function Get-ReleaseInfo {
     param([int]$TimeoutSec = 4)
     try {
         $u = 'https://gitee.com/api/v5/repos/' + $script:RepoGt + '/releases/latest'
-        $r = Invoke-RestMethod -Uri $u -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $r = Invoke-JsonUtf8 $u $TimeoutSec
         $ver = ([string]$r.tag_name).Trim()
         if ($ver.StartsWith('v') -or $ver.StartsWith('V')) { $ver = $ver.Substring(1) }
         if ($ver -match '^\d+\.\d+') {
