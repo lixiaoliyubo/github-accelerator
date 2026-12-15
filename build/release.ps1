@@ -17,7 +17,7 @@ param(
     [switch]$SkipPush
 )
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 $Root = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
@@ -99,10 +99,14 @@ if (-not $SkipPush) {
         $ghUrl = 'https://' + $Owner + ':' + $ghToken + '@github.com/' + $Owner + '/' + $Repo + '.git'
         $gtUrl = 'https://' + $Owner + ':' + $gtToken + '@gitee.com/' + $Owner + '/' + $Repo + '.git'
         git push $ghUrl main:main 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'GitHub 分支推送失败' }
         git push $ghUrl ('refs/tags/' + $Tag) 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'GitHub tag 推送失败' }
         Write-Ok 'GitHub 已推送'
         git push $gtUrl main:main 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Gitee 分支推送失败' }
         git push $gtUrl ('refs/tags/' + $Tag) 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Gitee tag 推送失败' }
         Write-Ok 'Gitee 已推送'
         git remote -v | Out-Null
     } finally {
