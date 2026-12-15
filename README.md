@@ -95,4 +95,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build\build.ps1
 
 ## 八、许可
 
-个人自用工具，可自由使用与修改；图标为自有品牌素材。
+本项目以 **MIT License** 开源，可自由使用、修改、分发与商用，详见 [LICENSE](LICENSE)。图标为自有品牌素材。
