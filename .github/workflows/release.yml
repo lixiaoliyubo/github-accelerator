@@ -1,4 +1,4 @@
-name: Release
+﻿name: Release
 
 on:
   push:
@@ -33,10 +33,13 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($tag)) { $tag = '${{ github.ref_name }}' }
           $exe = Get-ChildItem -Path 'dist' -Filter '*.exe' | Select-Object -First 1
           if (-not $exe) { throw '编译产物缺失' }
+          # 发行资产统一用 ASCII 文件名，避免平台对中文名的编码差异
+          $rel = Join-Path (Get-Location) 'GitHubAccelerator.exe'
+          Copy-Item -LiteralPath $exe.FullName -Destination $rel -Force
           $zip = "GitHubAccelerator_$tag.zip"
-          Compress-Archive -Path $exe.FullName, 'README.md', 'LICENSE', '一键加速.bat' -DestinationPath $zip -Force
+          Compress-Archive -Path $rel, 'README.md', 'LICENSE', '一键加速.bat' -DestinationPath $zip -Force
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EXE=$rel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "打包完成：$zip"
 

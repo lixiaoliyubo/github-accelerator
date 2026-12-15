@@ -86,6 +86,9 @@ Write-Step '编译 exe'
 $exe = Join-Path $Root 'dist\GitHub加速器.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw '编译产物不存在' }
 Write-Ok ('exe 大小 ' + [int]((Get-Item -LiteralPath $exe).Length / 1KB) + ' KB')
+# 发行资产用 ASCII 文件名，避免平台对中文名的编码差异
+$exeAscii = Join-Path $Root 'dist\GitHubAccelerator.exe'
+Copy-Item -LiteralPath $exe -Destination $exeAscii -Force
 
 # ---------- 3. 提交 + 打 tag ----------
 Write-Step '提交并打 tag'
@@ -141,10 +144,10 @@ Write-Ok ('GitHub Release: ' + $ghRelease.html_url)
 
 $ghAssets = @()
 foreach ($a in @($ghRelease.assets)) { if ($a -and $a.name) { $ghAssets += $a.name } }
-if ($ghAssets -notcontains 'GitHub加速器.exe') {
+if ($ghAssets -notcontains 'GitHubAccelerator.exe') {
     Write-Step '上传 exe 到 GitHub Release'
-    $up = 'https://uploads.github.com/repos/' + $Owner + '/' + $Repo + '/releases/' + $ghRelease.id + '/assets?name=' + [uri]::EscapeDataString('GitHub加速器.exe')
-    curl.exe -s -X POST $up -H ('Authorization: Bearer ' + $ghToken) -H 'Content-Type: application/octet-stream' --data-binary ('@' + $exe) | Out-Null
+    $up = 'https://uploads.github.com/repos/' + $Owner + '/' + $Repo + '/releases/' + $ghRelease.id + '/assets?name=' + 'GitHubAccelerator.exe'
+    curl.exe -s -X POST $up -H ('Authorization: Bearer ' + $ghToken) -H 'Content-Type: application/octet-stream' --data-binary ('@' + $exeAscii) | Out-Null
     Write-Ok 'exe 已上传'
 }
 
