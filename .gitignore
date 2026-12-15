@@ -1,0 +1,11 @@
+# hosts 备份
+hosts_backup_*.bak
+
+# 编译中间产物
+build/tmp/
+*.pdb
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store
