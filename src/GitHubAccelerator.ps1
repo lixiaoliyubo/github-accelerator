@@ -8,7 +8,9 @@
 param(
     [switch]$SpeedTestOnly,
     [switch]$Auto,
-    [string]$HostsFile = ''
+    [switch]$CheckUpdate,
+    [string]$HostsFile = '',
+    [string]$ExePath = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -20,6 +22,11 @@ $script:ToolDir   = Split-Path -Parent $PSCommandPath
 if (-not $script:ToolDir) { $script:ToolDir = (Get-Location).Path }
 $script:StartMark = '# === GitHub Accelerator START ==='
 $script:EndMark   = '# === GitHub Accelerator END ==='
+
+# 版本号（发版时由 build/release.ps1 自动改写，勿手改格式）
+$script:Version = '1.2.0'
+$script:RepoGh  = 'lixiaoliyubo/github-accelerator'
+$script:RepoGt  = 'lixiaoliyubo/github-accelerator'
 
 # 需要加速的域名（github.com 只影响主站，子域各写各的）
 $script:Targets = @(
@@ -64,7 +71,7 @@ function Write-Title {
     Clear-Host
     Write-Host ''
     Write-Host '  ==============================================================' -ForegroundColor DarkCyan
-    Write-Host '          GitHub 一键加速工具   v1.1' -ForegroundColor Cyan
+    Write-Host ('          GitHub 一键加速工具   v' + $script:Version) -ForegroundColor Cyan
     Write-Host '          DoH 解析  +  多线程并行测速  +  hosts 加速' -ForegroundColor DarkGray
     Write-Host '  ==============================================================' -ForegroundColor DarkCyan
     Write-Host ''
@@ -523,6 +530,148 @@ function Get-CurrentRows {
     return $rows
 }
 
+# ---------------- 版本与自动升级 ----------------
+
+# 取最新发行版信息：先问 Gitee（国内直连快），失败再问 GitHub
+function Get-ReleaseInfo {
+    param([int]$TimeoutSec = 4)
+    try {
+        $u = 'https://gitee.com/api/v5/repos/' + $script:RepoGt + '/releases/latest'
+        $r = Invoke-RestMethod -Uri $u -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $ver = ([string]$r.tag_name).Trim()
+        if ($ver.StartsWith('v') -or $ver.StartsWith('V')) { $ver = $ver.Substring(1) }
+        if ($ver -match '^\d+\.\d+') {
+            $dl = ''
+            foreach ($a in @($r.assets)) {
+                if ($a -and $a.browser_download_url) { $dl = [string]$a.browser_download_url; break }
+            }
+            if ([string]::IsNullOrEmpty($dl)) { $dl = 'https://gitee.com/' + $script:RepoGt + '/releases' }
+            return [pscustomobject]@{
+                Version = $ver
+                Url     = $dl
+                Page    = 'https://gitee.com/' + $script:RepoGt + '/releases'
+                Source  = 'Gitee'
+                Notes   = [string]$r.body
+            }
+        }
+    } catch { }
+    try {
+        $u = 'https://api.github.com/repos/' + $script:RepoGh + '/releases/latest'
+        $h = @{ 'User-Agent' = 'GitHubAccelerator'; 'Accept' = 'application/vnd.github+json' }
+        $r = Invoke-RestMethod -Uri $u -Headers $h -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $ver = ([string]$r.tag_name).Trim()
+        if ($ver.StartsWith('v') -or $ver.StartsWith('V')) { $ver = $ver.Substring(1) }
+        if ($ver -match '^\d+\.\d+') {
+            $dl = ''
+            foreach ($a in @($r.assets)) {
+                if ($a -and $a.browser_download_url) { $dl = [string]$a.browser_download_url; break }
+            }
+            if ([string]::IsNullOrEmpty($dl)) { $dl = 'https://github.com/' + $script:RepoGh + '/releases' }
+            return [pscustomobject]@{
+                Version = $ver
+                Url     = $dl
+                Page    = 'https://github.com/' + $script:RepoGh + '/releases'
+                Source  = 'GitHub'
+                Notes   = [string]$r.body
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Test-NewerVersion {
+    param($Info)
+    if ($null -eq $Info) { return $false }
+    try { return ([version]$Info.Version -gt [version]$script:Version) } catch { return $false }
+}
+
+# 自动升级：下载新 exe → 退出后由外部小脚本替换本体 → 重新启动
+function Invoke-SelfUpdate {
+    param($Info)
+    $tmpDir = Join-Path $env:TEMP 'GitHubAcceleratorUpdate'
+    if (-not (Test-Path -LiteralPath $tmpDir)) { New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null }
+    $tmpExe = Join-Path $tmpDir 'GitHubAccelerator_new.exe'
+    Write-Host ('  正在下载 v' + $Info.Version + '（来源 ' + $Info.Source + '）...') -ForegroundColor DarkGray
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $Info.Url -OutFile $tmpExe -TimeoutSec 120 -UseBasicParsing -ErrorAction Stop
+    } catch {
+        Write-Host ('  下载失败：' + $_.Exception.Message) -ForegroundColor Red
+        Write-Host ('  可手动前往发行页下载：' + $Info.Page) -ForegroundColor Yellow
+        return
+    }
+    $len = 0
+    try { $len = (Get-Item -LiteralPath $tmpExe).Length } catch { }
+    if ($len -lt 50KB) {
+        Write-Host '  下载内容不完整，已放弃升级，请到发行页手动下载。' -ForegroundColor Yellow
+        Write-Host ('  ' + $Info.Page) -ForegroundColor DarkGray
+        return
+    }
+
+    $target = $script:ExePath
+    if ([string]::IsNullOrEmpty($target) -or -not (Test-Path -LiteralPath $target)) {
+        Write-Host ('  新版本已下载到：' + $tmpExe) -ForegroundColor Green
+        Write-Host '  当前是以脚本方式运行，请手动用该文件替换 exe。' -ForegroundColor Yellow
+        return
+    }
+
+    $stub = Join-Path $tmpDir 'apply_update.ps1'
+    $stubBody = @'
+param([int]$TargetPid, [string]$Source, [string]$Dest)
+Wait-Process -Id $TargetPid -Timeout 60 -ErrorAction SilentlyContinue
+$ok = $false
+for ($i = 0; $i -lt 40; $i++) {
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Dest -Force -ErrorAction Stop
+        $ok = $true
+        break
+    } catch {
+        Start-Sleep -Milliseconds 500
+    }
+}
+if ($ok) { Start-Process -FilePath $Dest }
+'@
+    [IO.File]::WriteAllText($stub, $stubBody, (New-Object System.Text.UTF8Encoding($true)))
+    $args2 = '-NoProfile -ExecutionPolicy Bypass -File "' + $stub + '" -TargetPid ' + $PID + ' -Source "' + $tmpExe + '" -Dest "' + $target + '"'
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $args2 -WindowStyle Hidden | Out-Null
+    Write-Host '  已下载完成，工具会关闭并自动替换为新版本，请稍等几秒。' -ForegroundColor Green
+    Start-Sleep -Seconds 1
+    exit
+}
+
+function Invoke-CheckUpdate {
+    param([switch]$Interactive)
+    Write-Step '检查更新（Gitee 优先，失败回退 GitHub）'
+    $info = Get-ReleaseInfo 5
+    if ($null -eq $info) {
+        Write-Host '  查询失败：两个平台都没取到发行版信息，可能是网络问题。' -ForegroundColor Yellow
+        Write-Host ('  手动查看：https://gitee.com/' + $script:RepoGt + '/releases') -ForegroundColor DarkGray
+        return
+    }
+    Write-Host ('  当前版本 v' + $script:Version + '    最新版本 v' + $info.Version + '（来自 ' + $info.Source + '）') -ForegroundColor Cyan
+    if (-not (Test-NewerVersion $info)) {
+        Write-Host '  已是最新版本。' -ForegroundColor Green
+        return
+    }
+    Write-Host ''
+    if (-not [string]::IsNullOrWhiteSpace($info.Notes)) {
+        $lines = @($info.Notes -split "`r?`n" | Select-Object -First 8)
+        foreach ($l in $lines) { Write-Host ('  ' + $l) -ForegroundColor DarkGray }
+        Write-Host ''
+    }
+    if (-not $Interactive) { return }
+    $ans = Read-Host '  发现新版本，现在下载并升级？(y/N)'
+    if ($ans -match '^(y|Y)') { Invoke-SelfUpdate $info }
+}
+
+function Show-UpdateHint {
+    $info = $script:UpdateInfo
+    if (Test-NewerVersion $info) {
+        Write-Host ('  发现新版本 v' + $info.Version + '（当前 v' + $script:Version + '），按 [5] 可一键升级' + ' ') -ForegroundColor Yellow
+        Write-Host ''
+    }
+}
+
 # ---------------- 动作 ----------------
 
 function Test-Access {
@@ -599,6 +748,14 @@ function Show-Status {
 
 # ---------------- 入口 ----------------
 
+if ($CheckUpdate) {
+    Write-Title
+    Invoke-CheckUpdate
+    Write-Host ''
+    if (-not $Auto) { [void](Read-Host '  按回车键退出') }
+    exit
+}
+
 if ($SpeedTestOnly) {
     Invoke-SpeedTestOnly
     Write-Host ''
@@ -617,12 +774,18 @@ if ($Auto) {
     exit
 }
 
+# 启动时静默检查一次发行版（3 秒超时，不影响正常使用）
+$script:UpdateInfo = $null
+try { $script:UpdateInfo = Get-ReleaseInfo 3 } catch { }
+
 while ($true) {
     Write-Title
+    Show-UpdateHint
     Write-Host '   [1]  一键加速（推荐，写入 hosts 并刷新 DNS）' -ForegroundColor White
     Write-Host '   [2]  仅测速（不修改系统，先看效果）' -ForegroundColor White
     Write-Host '   [3]  恢复默认（清除本工具写入的记录）' -ForegroundColor White
     Write-Host '   [4]  查看当前加速状态' -ForegroundColor White
+    Write-Host '   [5]  检查更新（发现新版本可一键升级）' -ForegroundColor White
     Write-Host '   [0]  退出' -ForegroundColor DarkGray
     Write-Host ''
     $choice = Read-Host '   请输入序号'
@@ -647,6 +810,13 @@ while ($true) {
             [void](Read-Host '  按回车返回菜单')
         }
         '4' { Show-Status; Write-Host ''; [void](Read-Host '  按回车返回菜单') }
+        '5' {
+            Write-Title
+            Invoke-CheckUpdate -Interactive
+            $script:UpdateInfo = Get-ReleaseInfo 3
+            Write-Host ''
+            [void](Read-Host '  按回车返回菜单')
+        }
         '0' { exit }
         default { }
     }

@@ -30,6 +30,7 @@
 | `2` | 仅测速：只看各域名最优 IP 与延迟，不改系统 |
 | `3` | 恢复默认：清掉本工具写的记录，hosts 回到原样 |
 | `4` | 查看当前加速状态：列出已生效 IP 并复测延迟 |
+| `5` | 检查更新：对比最新发行版，发现新版本可一键下载替换 |
 | `0` | 退出 |
 
 ### 2. 源码脚本
@@ -93,6 +94,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build\build.ps1
 - hosts 区块用开始/结束标记包裹，正则匹配删除，避免误删系统原有内容。
 - 证书校验用 `SslStream` + SAN 通配符匹配，是「不写坏」的关键一步。
 
-## 八、许可
+## 八、自动检查更新
+
+每次打开工具都会在 3 秒内静默查一次发行版（先问 Gitee，失败再回退 GitHub），有新版就在菜单上方黄字提示，按 `5` 查看更新内容并一键升级。
+
+- 升级流程：下载新 exe → 退出 → 后台小脚本等进程结束后替换本体 → 自动重新打开
+- 以脚本方式运行时（没有 exe 路径）不替换本体，只把新文件下到 `%TEMP%\GitHubAcceleratorUpdate`
+- 命令行单独检查：`powershell -NoProfile -ExecutionPolicy Bypass -File .\src\GitHubAccelerator.ps1 -CheckUpdate`
+
+## 九、自动发行
+
+- **CI 发版（主路径）**：推一个 `v*` tag，`.github/workflows/release.yml` 会在 windows-latest 上编译 exe、打包 zip、创建 Release 并附上产物，同时自动生成 Release Notes。
+- **一键双端发版**：`.\build\release.ps1 -Version 1.2.1` 一条命令完成改版本号 → 编译 → 提交 → 打 tag → 推 GitHub/Gitee → 等 Actions 产出 Release → 建 Gitee 发行版并上传 exe。
+- 令牌优先读环境变量 `GITHUB_TOKEN` / `GITEE_TOKEN`，否则从本机 `accounts.md` 里取，**不会写进仓库**；推送同样走一次性含令牌 URL，`git remote` 保持为空。
+
+## 十、许可
 
 本项目以 **MIT License** 开源，可自由使用、修改、分发与商用，详见 [LICENSE](LICENSE)。图标为自有品牌素材。

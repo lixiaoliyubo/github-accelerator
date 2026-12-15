@@ -8,8 +8,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("GitHub 加速器")]
 [assembly: AssemblyDescription("GitHub 一键加速工具：DoH 解析 + 多线路测速 + hosts 落地")]
 [assembly: AssemblyCompany("源动力")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace GitHubAccelerator
 {
@@ -42,7 +42,9 @@ namespace GitHubAccelerator
                     }
                 }
 
-                string arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\"";
+                // 把 exe 自身路径传给脚本，供自动升级时替换本体
+                string arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" -ExePath \""
+                    + Application.ExecutablePath + "\"";
                 foreach (string a in args)
                 {
                     arguments += " " + (a.IndexOf(' ') >= 0 ? "\"" + a + "\"" : a);

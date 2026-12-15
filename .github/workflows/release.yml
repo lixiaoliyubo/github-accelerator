@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发版的 tag（例如 v1.2.0）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 编译 exe（.NET Framework 自带 csc）
+        shell: powershell
+        run: .\build\build.ps1
+
+      - name: 打包发行包
+        shell: powershell
+        run: |
+          $tag = if ('${{ github.event.inputs.tag }}' -ne '') { '${{ github.event.inputs.tag }}' } else { '${{ github.ref_name }}' }
+          $zip = "GitHub加速器_$tag.zip"
+          Compress-Archive -Path "dist\GitHub加速器.exe", "README.md", "LICENSE", "一键加速.bat" -DestinationPath $zip -Force
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: GitHub 加速器 ${{ env.TAG }}
+          generate_release_notes: true
+          files: |
+            dist/GitHub加速器.exe
+            ${{ env.ZIP }}
