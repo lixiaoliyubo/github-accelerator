@@ -39,6 +39,25 @@ $script:Targets = @(
     'github.githubassets.com'
 )
 
+# 兜底 IP 池：DoH 只给就近节点，国内 DNS 常返回不可达的加速节点，
+# 这里补上 GitHub 官方公布的段内地址，仍会逐个过延迟 + 证书校验，不合格照样丢弃。
+$script:Fallback = @{
+    'github.com'                            = @('20.27.177.113', '20.200.245.247', '140.82.112.3', '140.82.113.3', '140.82.114.3', '140.82.121.3')
+    'api.github.com'                        = @('20.205.243.168', '20.200.245.245', '140.82.112.6', '140.82.113.6', '140.82.121.6')
+    'codeload.github.com'                   = @('20.205.243.165', '140.82.112.9', '140.82.113.9', '140.82.121.9')
+    'raw.githubusercontent.com'             = @('185.199.108.133', '185.199.109.133', '185.199.110.133', '185.199.111.133')
+    'objects.githubusercontent.com'         = @('185.199.108.133', '185.199.110.133')
+    'release-assets.githubusercontent.com'  = @('185.199.108.133', '185.199.110.133')
+    'media.githubusercontent.com'           = @('185.199.108.133', '185.199.110.133')
+    'gist.github.com'                       = @('20.27.177.113', '140.82.112.3', '140.82.114.3')
+    'gist.githubusercontent.com'            = @('185.199.108.133', '185.199.110.133')
+    'avatars.githubusercontent.com'         = @('185.199.108.133', '185.199.110.133')
+    'user-images.githubusercontent.com'     = @('185.199.108.133', '185.199.110.133')
+    'private-user-images.githubusercontent.com' = @('185.199.108.133', '185.199.110.133')
+    'camo.githubusercontent.com'            = @('185.199.108.133', '185.199.110.133')
+    'github.githubassets.com'               = @('185.199.108.215', '185.199.110.215')
+}
+
 # ---------------- 基础工具 ----------------
 
 function Write-Title {
@@ -176,6 +195,9 @@ function Measure-Targets {
         $i++
         Write-Host ('  [{0,2}/{1}] {2,-42}' -f $i, $script:Targets.Count, $d) -NoNewline
         $ips = @(Resolve-DohAddress $d)
+        if ($script:Fallback.ContainsKey($d)) {
+            $ips = @($ips + $script:Fallback[$d] | Select-Object -Unique)
+        }
         if ($ips.Count -eq 0) {
             Write-Host '解析失败，跳过' -ForegroundColor DarkYellow
             continue
@@ -203,7 +225,7 @@ function Measure-Targets {
         foreach ($c in $sorted) {
             $tries++
             if (Test-TlsName $c.IP $d) { $picked = $c; break }
-            if ($tries -ge 4) { break }
+            if ($tries -ge 6) { break }
         }
         if ($null -ne $picked) {
             Write-Host ('{0,-16}{1,5} ms' -f $picked.IP, $picked.Ms) -ForegroundColor Green
