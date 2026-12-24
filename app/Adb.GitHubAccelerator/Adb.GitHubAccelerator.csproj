@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>GitHubAccelerator</AssemblyName>
+    <RootNamespace>Adb.GitHubAccelerator</RootNamespace>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Description>GitHub 一键加速：本机代理 + 本地证书接管 + 免 SNI 上游，只接管 GitHub 域名，单文件 exe 双击即用</Description>
+  </PropertyGroup>
+
+  <!-- 发布：dotnet publish -c Release 产出单文件自包含 exe -->
+  <PropertyGroup>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\bg-deepspace.jpg" />
+    <Resource Include="Assets\bg-light.jpg" />
+    <Resource Include="Assets\spark.png" />
+    <Resource Include="Assets\github-mark.png" />
+    <Resource Include="Assets\github-mark-dark.png" />
+    <Resource Include="Assets\water-light.jpg" />
+    <Resource Include="Assets\water-dark.jpg" />
+    <Resource Include="Assets\water-light-teal.jpg" />
+    <Resource Include="Assets\water-dark-teal.jpg" />
+  </ItemGroup>
+
+  <!-- 测试项目需要访问 Core/Const 内部成员 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="Adb.GitHubAccelerator.Tests" />
+  </ItemGroup>
+
+  <!-- 版本号常量由 Directory.Build.props 的 AppVersion 注入，避免 Core.cs 与工程文件双写 -->
+  <Target Name="GenerateAppVersion" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <_AppVersionFile>$(IntermediateOutputPath)AppVersion.g.cs</_AppVersionFile>
+      <!-- %3B 是 MSBuild 的字面分号转义，避免 Lines 参数按分号切行；命名空间必须与 Core.cs 一致才能 partial 合并 -->
+      <_AppVersionSource>namespace Adb.GitHubAccelerator.Shared%3B static partial class Const { public const string Version = &quot;$(AppVersion)&quot;%3B }</_AppVersionSource>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_AppVersionFile)" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="$(_AppVersionSource)" />
+    <ItemGroup>
+      <Compile Include="$(_AppVersionFile)" />
+    </ItemGroup>
+  </Target>
+
+</Project>

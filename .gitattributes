@@ -1,0 +1,26 @@
+# 统一换行符与二进制判定，避免 Windows/Linux 之间来回改行尾
+* text=auto
+
+# 源码：Windows 侧开发，保持 CRLF
+*.cs      text eol=crlf
+*.xaml    text eol=crlf
+*.csproj  text eol=crlf
+*.props   text eol=lf
+*.sln     text eol=crlf
+*.ps1     text eol=crlf
+*.bat     text eol=crlf
+
+# 文本类：统一 LF
+*.md      text eol=lf
+*.yml     text eol=lf
+*.json    text eol=lf
+*.gitignore text eol=lf
+.gitattributes text eol=lf
+.editorconfig  text eol=lf
+
+# 二进制：不要当文本处理，也不要压缩/合并 diff
+*.png     binary
+*.jpg     binary
+*.ico     binary
+*.pfx     binary
+*.zip     binary

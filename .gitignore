@@ -1,0 +1,22 @@
+# hosts 备份
+hosts_backup_*.bak
+
+# 编译中间产物（任意层级，app 与 tests 都覆盖）
+[Bb]in/
+[Oo]bj/
+.vs/
+*.pdb
+*.suo
+*.user
+build/tmp/
+
+# 编译产物不进仓库，统一由 Releases 分发
+dist/publish/
+dist/GitHubAccelerator.exe
+dist/GitHub加速器.exe
+dist/app.ico
+
+# 系统文件
+Thumbs.db
+desktop.ini
+.DS_Store

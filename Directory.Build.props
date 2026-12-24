@@ -1,0 +1,32 @@
+<Project>
+
+  <!-- 版本单一真源：升版本只改 AppVersion 一行，csproj 不再重复写 Version -->
+  <PropertyGroup>
+    <AppVersion>2.4.2</AppVersion>
+    <Version>$(AppVersion)</Version>
+    <FileVersion>$(AppVersion).0</FileVersion>
+    <AssemblyVersion>$(AppVersion).0</AssemblyVersion>
+  </PropertyGroup>
+
+  <!-- 所有项目共用的元数据 -->
+  <PropertyGroup>
+    <ProductName>GitHub 加速器</ProductName>
+    <!-- 文件属性里给用户看的名字：程序集名保持 ASCII，标题与产品名用中文 -->
+    <AssemblyTitle>GitHub 加速器</AssemblyTitle>
+    <Product>GitHub 加速器</Product>
+    <Company>源动力 / 阿波技术栈</Company>
+    <Authors>源动力</Authors>
+    <Copyright>Copyright (c) 2026 源动力 (lixiaoliyubo) · MIT License</Copyright>
+    <RepositoryUrl>https://github.com/lixiaoliyubo/github-accelerator</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <!-- 编译期约束：警告等级拉到最高，构建必须零警告（CI 里带 -warnaserror） -->
+  <PropertyGroup>
+    <WarningLevel>4</WarningLevel>
+  </PropertyGroup>
+
+</Project>

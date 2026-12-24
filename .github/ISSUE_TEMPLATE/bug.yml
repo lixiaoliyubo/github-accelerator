@@ -1,0 +1,72 @@
+name: 反馈问题
+description: 打不开、报错、行为异常，或某个站点被误代理
+title: "[问题] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先看 `docs/故障排查.md`，里面「打开加速后仍打不开」「退出后反而上不了网」两节覆盖了绝大多数情况。
+        日志里请不要粘贴令牌、Cookie 等敏感内容。
+
+  - type: input
+    id: version
+    attributes:
+      label: 程序版本
+      description: 设置页右上角显示，或看 exe 属性里的文件版本
+      placeholder: 例如 v2.3.2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 系统
+      options:
+        - Windows 11 x64
+        - Windows 10 x64
+        - 其它（请在现象里补充）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: browser
+    attributes:
+      label: 出问题的浏览器
+      options:
+        - Edge
+        - Chrome
+        - Firefox
+        - 命令行 / git
+        - 其它
+    validations:
+      required: false
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 具体现象
+      description: 点了什么、看到什么、期望是什么。打不开的请写清是网页、下载、还是 git
+    placeholder: |
+      点「启动加速」后能量球变成「加速中」，但打开 https://github.com/ 一直转圈。
+      已完全退出浏览器再打开，仍不行。
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志
+      description: 界面底部运行日志的相关几行，或 `%LOCALAPPDATA%\GitHubAccelerator\serve.log` 的片段
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 已确认
+      options:
+        - label: 已完全退出浏览器（含后台进程）再打开
+        - label: 已读过 docs/故障排查.md 对应章节
+        - label: 日志里没有粘贴令牌或 Cookie

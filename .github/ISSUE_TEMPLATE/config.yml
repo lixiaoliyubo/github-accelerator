@@ -1,0 +1,9 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: 使用问题先看文档
+    url: https://github.com/lixiaoliyubo/github-accelerator/blob/main/docs/故障排查.md
+    about: 打开加速后仍打不开、退出后上不了网、证书报错等常见情况都在这里
+  - name: Gitee 镜像仓库
+    url: https://gitee.com/lixiaoliyubo/github-accelerator/issues
+    about: GitHub 访问不畅时可以在 Gitee 侧提交

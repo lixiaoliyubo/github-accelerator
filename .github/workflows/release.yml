@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发版的 tag（例如 v2.3.1）'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: 校验 tag 与源码版本一致
+        shell: pwsh
+        run: |
+          $tag = '${{ github.event.inputs.tag }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = '${{ github.ref_name }}' }
+          $v = $tag.TrimStart('v')
+          $text = Get-Content -LiteralPath 'Directory.Build.props' -Raw
+          $m = [regex]::Match($text, '<AppVersion>([^<]+)</AppVersion>')
+          if (-not $m.Success) { throw 'Directory.Build.props 里找不到 <AppVersion>' }
+          $appVersion = $m.Groups[1].Value.Trim()
+          if ($appVersion -ne $v) {
+            throw "tag=$tag 与 AppVersion=$appVersion 不一致，先改版本号再打 tag"
+          }
+          Write-Host "版本一致：$v"
+
+      - name: 编译 exe（自包含单文件）
+        shell: pwsh
+        run: ./build/build.ps1
+
+      - name: 打包发行包
+        shell: pwsh
+        run: |
+          $tag = '${{ github.event.inputs.tag }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = '${{ github.ref_name }}' }
+          $exe = Get-ChildItem -Path 'dist' -Filter '*.exe' | Select-Object -First 1
+          if (-not $exe) { throw '编译产物缺失' }
+          # 发行资产统一用 ASCII 文件名，避免平台对中文名的编码差异
+          $rel = Join-Path (Get-Location) 'GitHubAccelerator.exe'
+          Copy-Item -LiteralPath $exe.FullName -Destination $rel -Force
+          $zip = "GitHubAccelerator_$tag.zip"
+          Compress-Archive -Path $rel, 'README.md', 'LICENSE', 'CHANGELOG.md' -DestinationPath $zip -Force
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "EXE=$rel" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "打包完成：$zip"
+
+      - name: 存档构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: GitHubAccelerator-${{ env.TAG }}
+          path: |
+            ${{ env.EXE }}
+            ${{ env.ZIP }}
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: GitHub 加速器 ${{ env.TAG }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.EXE }}
+            ${{ env.ZIP }}
